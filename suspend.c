@@ -1,0 +1,356 @@
+/*
+	mini - a Free Software replacement for the Nintendo/BroadOn IOS.
+	suspend (yellow LED / idle) support
+
+Copyright (C) 2026 		Techflash
+
+# This code is licensed to you under the terms of the GNU GPL, version 2;
+# see file COPYING or http://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+*/
+
+#include <string.h>
+#include "types.h"
+#include "utils.h"
+#include "hollywood.h"
+#include "gpio.h"
+#include "gecko.h"
+#include "powerpc.h"
+#include "suspend.h"
+#include "irq.h"
+#include "memory.h"
+
+#ifndef BIT
+#define BIT(n) (1u << (n))
+#endif
+
+#define IDLE_RESETS		0x018F3FCF
+
+/* HW_IFPOWER (ACRCLKGATE) while idle; differs from what STM does in bit1, which kills MEM1 */
+#define IDLE_IFPOWER		(0x003ec5ed | BIT(1))
+
+/* HW_IOPWRCTRL bits; differs from what STM does in bit2/3, which kills MEM1 */
+#define IDLE_IOPWR_CLR		(0x1 | 0x2 | 0x400 | 0x800)
+#define IOPWR_ALL		0x0fffffff
+
+#define TIMER_HZ		1898437		/* HW_TIMER: 243 MHz / 128 */
+#define TIMER_TICKS_PER_MS	1898		/* same value irq.h uses */
+#define BLINK_MS		250
+
+#define POWER_DEBOUNCE_US	20000
+
+static u32 suspend_count;
+
+static void led(int on)
+{
+	if (on)
+		set32(HW_GPIO1OUT, GP_SLOTLED);
+	else
+		clear32(HW_GPIO1OUT, GP_SLOTLED);
+}
+
+#ifndef NDEBUG
+#define DBG(...)	gecko_printf(__VA_ARGS__)
+
+/* Debug check that memory really did come through untouched: checksum MEM1
+ * and the part of MEM2 below MINI's own area in 1 MB blocks, before and after. */
+#define MEM1_BLOCKS	24
+#define MEM2_BASE	0x10000000
+#define MEM2_MAXBLOCKS	64
+#define SUM_BLOCKS	(MEM1_BLOCKS + MEM2_MAXBLOCKS)
+extern char __mem2_area_start[];
+static u32 sums[SUM_BLOCKS];
+
+static u32 mem2_blocks(void)
+{
+	u32 n = ((u32)__mem2_area_start - MEM2_BASE) >> 20;
+
+	return n > MEM2_MAXBLOCKS ? MEM2_MAXBLOCKS : n;
+}
+
+static u32 *block_addr(u32 b)
+{
+	u32 a = b < MEM1_BLOCKS ? b << 20 : MEM2_BASE + ((b - MEM1_BLOCKS) << 20);
+
+	__asm__("" : "+r"(a));		/* physical 0 as a pointer the compiler can't see through */
+	return (u32 *)a;
+}
+
+static void mem_sums(u32 *out)
+{
+	u32 b, i, n = MEM1_BLOCKS + mem2_blocks();
+
+	for (b = 0; b < n; b++) {
+		const vu32 *p = block_addr(b);
+		u32 h = 0;
+
+		dc_invalidaterange((void *)p, 0x100000);
+		for (i = 0; i < 0x100000 / 4; i++)
+			h = ((h << 5) | (h >> 27)) ^ p[i];
+		out[b] = h;
+	}
+}
+
+static void mem_report(void)
+{
+	u32 now[SUM_BLOCKS], b, n = MEM1_BLOCKS + mem2_blocks(), bad1 = 0, bad2 = 0;
+
+	mem_sums(now);
+	for (b = 0; b < n; b++) {
+		if (now[b] == sums[b])
+			continue;
+		if (b < MEM1_BLOCKS)
+			bad1 |= 1u << b;
+		else
+			bad2++;
+	}
+	if (bad1 || bad2)
+		DBG("suspend: memory CHANGED: MEM1 blocks %06x, %u MEM2 blocks of %u\n", bad1, bad2, mem2_blocks());
+	else
+		DBG("suspend: MEM1 and MEM2 (%u MB) intact\n", mem2_blocks());
+}
+#else
+#define DBG(...)	do { } while (0)
+#endif
+
+/* essentially the sequence STM does */
+static void idle_prep(void)
+{
+	set32(HW_CLOCKS, HW_CLOCKS_FX);
+	udelay(2);
+	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(10);
+	set32(HW_PLLDSK, 1 << 6);
+	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(20);
+
+	udelay(500);
+
+	set32(HW_BOOT0, 1 << 13);
+	clear32(HW_IOPWRCTRL, IDLE_IOPWR_CLR);
+
+	write32(HW_IFPOWER, IDLE_IFPOWER);
+}
+
+/* switch to 81MHz clock */
+static void switch_clocks(void)
+{
+	u32 major = (read32(HW_VERSION) >> 4) & 0xf;
+	int bollywood = major >= 2;
+
+	set32(HW_CLOCKS, HW_CLOCKS_FX);
+	udelay(2);
+	mask32(HW_PLLSYS, 0x07fc0000, (bollywood ? 0x08 : 0x10) << 18);
+	mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? 0x0c : 0x18);
+	udelay(20000);
+	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(10);
+	clear32(HW_PLLDSK, 0x40);
+	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(2);
+	clear32(HW_BOOT0, 0x4000 | 0x2000);
+	udelay(2);
+	clear32(HW_CLOCKS, HW_CLOCKS_FX);
+}
+
+static void power_arm(void)
+{
+	u32 in = read32(HW_GPIO1IN) & GP_POWER;
+
+	clear32(HW_GPIO1OWNER, GP_POWER);
+	clear32(HW_GPIO1DIR, GP_POWER);
+	mask32(HW_GPIO1INTLVL, GP_POWER, ~in & GP_POWER);
+	write32(HW_GPIO1INTFLAG, GP_POWER);
+	set32(HW_GPIO1INTENABLE, GP_POWER);
+	udelay(POWER_DEBOUNCE_US);
+	DBG("suspend: power armed, in=%u lvl=%u flag=%u\n", in ? 1 : 0,
+	    (read32(HW_GPIO1INTLVL) & GP_POWER) ? 1 : 0, (read32(HW_GPIO1INTFLAG) & GP_POWER) ? 1 : 0);
+	write32(HW_GPIO1INTFLAG, GP_POWER);
+}
+
+/* Timeouts longer than one pass of the 32-bit timer (~37 minutes) are done in
+ * pieces of up to 1000 seconds */
+static int alarm_next(u32 *secs, u32 *ms)
+{
+	u32 ticks, chunk;
+
+	if (*secs) {
+		chunk = *secs > 1000 ? 1000 : *secs;
+
+		*secs -= chunk;
+		ticks = chunk * TIMER_HZ;
+	}
+	else if (*ms) {
+		ticks = *ms * TIMER_TICKS_PER_MS;
+		*ms = 0;
+	}
+	else
+		return 0;
+
+	/* HW_TIMER is derived from the system clock: while FX is selected,
+	 * the system runs at 162 MHz instead of 243 MHz, so the timer ticks
+	 * at 2/3 of its normal rate
+	 */
+	if (read32(HW_CLOCKS) & HW_CLOCKS_FX)
+		ticks = ticks / 3 * 2 + (ticks % 3) * 2 / 3;
+
+	/* move the alarm first: the flag is level, and clearing it while the old
+	 * alarm still matches (like MINI's own periodic one) does nothing */
+	write32(HW_ALARM, read32(HW_TIMER) + (ticks < 2 ? 2 : ticks));
+	write32(HW_ARMIRQFLAG, IRQF_TIMER);
+	return 1;
+}
+
+static u32 wait_for_wake(const struct suspend_params *p)
+{
+	u32 secs = p->timeout.seconds, ms = p->timeout.milliseconds;
+	u32 blink = 0, last = read32(HW_TIMER), now;
+	int ledon = !!(p->options & (SUSPEND_OPT_LED_ON | SUSPEND_OPT_LED_BLINK));
+
+	if (p->wake_events & SUSPEND_WAKE_POWER)
+		power_arm();
+	if (p->wake_events & SUSPEND_WAKE_TIMEOUT) {
+		/* interrupts are off, but the flag only shows up if it's unmasked */
+		set32(HW_ARMIRQMASK, IRQF_TIMER);
+		if (!alarm_next(&secs, &ms))
+			return SUSPEND_WOKE_TIMEOUT;
+	}
+
+	led(ledon);
+	for (;;) {
+		if ((p->wake_events & SUSPEND_WAKE_POWER) &&
+		    (read32(HW_GPIO1INTFLAG) & GP_POWER))
+			return SUSPEND_WOKE_POWER;
+		if ((p->wake_events & SUSPEND_WAKE_TIMEOUT) &&
+		    (read32(HW_ARMIRQFLAG) & IRQF_TIMER)) {
+			write32(HW_ARMIRQFLAG, IRQF_TIMER);
+			if (!alarm_next(&secs, &ms))
+				return SUSPEND_WOKE_TIMEOUT;
+		}
+		if (p->options & SUSPEND_OPT_LED_BLINK) {
+			now = read32(HW_TIMER);
+			if (now - last >= BLINK_MS * TIMER_TICKS_PER_MS) {
+				last = now;
+				blink ^= 1;
+				led(blink);
+			}
+		}
+		udelay(500);
+	}
+}
+
+u32 suspend_enter(const struct suspend_params *p)
+{
+	u32 saved_resets = read32(HW_RESETS);
+	u32 saved_owner = read32(HW_GPIO1OWNER);
+	u32 saved_dir = read32(HW_GPIO1DIR);
+	u32 saved_out = read32(HW_GPIO1OUT);
+	u32 saved_enable = read32(HW_GPIO1ENABLE);
+	u32 saved_gpiolvl = read32(HW_GPIO1INTLVL);
+	u32 saved_gpioen = read32(HW_GPIO1INTENABLE);
+	u32 saved_ifpower = read32(HW_IFPOWER);
+	u32 saved_irqmask = read32(HW_ARMIRQMASK);
+	u32 saved_fiq = read32(HW_ARMFIQMASK);
+	u32 saved_ipcctrl;
+	u32 cookie, reason;
+
+	if (!p->wake_events || (p->wake_events & ~SUSPEND_WAKE_KNOWN)) {
+		DBG("suspend: bad wake events %08x\n", p->wake_events);
+		return SUSPEND_WOKE_INVALID;
+	}
+
+	cookie = irq_kill();
+
+	/* the PPC may have only just finished talking to the USB Gecko */
+	udelay(5000);
+	DBG("suspend: enter %u (events %08x, timeout %us %ums, opts %04x)\n",
+	    suspend_count + 1, p->wake_events, p->timeout.seconds,
+	    p->timeout.milliseconds, p->options);
+
+	/* optionally make sure the next boot doesn't see the no-reset magic for debugging */
+	if (p->options & SUSPEND_OPT_CLR_NORESET) {
+		write32(0xfffff0, 0);
+		dc_flushrange((void *)0xfffff0, 4);
+	}
+
+	/* take the slot LED and DC/DC regulator away from Broadway */
+	clear32(HW_GPIO1OWNER, GP_SLOTLED | GP_DCDC);
+	set32(HW_GPIO1DIR, GP_SLOTLED);
+	set32(HW_GPIO1ENABLE, GP_SLOTLED);
+	led(0);
+
+	/* resetting Broadway raises the PI reset IRQ (??), whose handler would
+	 * reset the whole system: keep it masked while Broadway is held */
+	irq_disable(IRQ_PIRST);
+
+#ifndef NDEBUG
+	mem_sums(sums);
+#endif
+
+	/* Broadway must have flushed its caches before asking for this */
+	powerpc_hang();
+	set32(HW_AIPPROT, AIPPROT_ENAHBIOPI); /* just in case */
+
+	set32(HW_BOOT0, 1 << 14);
+	udelay(50);
+	write32(HW_RESETS, IDLE_RESETS);
+	udelay(50);
+	idle_prep();
+	if (!(p->options & SUSPEND_OPT_KEEP_FAN))
+		clear32(HW_GPIO1OUT, GP_FAN);
+	clear32(HW_GPIO1OUT, GP_DCDC);
+	udelay(1000);
+	DBG("suspend: idle\n");
+
+	reason = wait_for_wake(p);
+
+	/* wake back up */
+	set32(HW_GPIO1OUT, GP_DCDC);
+	udelay(250000);
+	write32(HW_IFPOWER, saved_ifpower);
+	udelay(2000);
+	write32(HW_IOPWRCTRL, IOPWR_ALL);
+	udelay(2000);
+	switch_clocks();
+	udelay(2000);
+	/* STM_Wakeup finishes with a hot reset; we release the blocks from
+	 * reset ourselves, but keep Broadway held */
+	write32(HW_RESETS, (saved_resets & ~(HW_RESETS_RSTB_CPU | HW_RESETS_SRSTB_CPU)) | (read32(HW_RESETS) & (HW_RESETS_RSTB_CPU | HW_RESETS_SRSTB_CPU)));
+	udelay(2000);
+	set32(HW_GPIO1OUT, GP_FAN);
+
+	/* the interrupt controller may have lost its state while powered down */
+	write32(HW_ARMIRQMASK, saved_irqmask & ~IRQF_PIRST);
+	write32(HW_ARMFIQMASK, saved_fiq);
+	irq_set_alarm(20, 1);
+	write32(HW_GPIO1INTENABLE, saved_gpioen);
+	write32(HW_GPIO1INTLVL, saved_gpiolvl);
+	write32(HW_GPIO1INTFLAG, GP_POWER);
+	/* IPC interrupt on X1, lost along with the rest */
+	saved_ipcctrl = read32(HW_IPC_ARMCTRL);
+	write32(HW_IPC_ARMCTRL, 0x10);
+	suspend_count++;
+
+	(void)saved_ipcctrl;
+	DBG("suspend: woke (%s), ipc ctrl was %08x\n",
+	    reason == SUSPEND_WOKE_POWER ? "power button" : "timeout", saved_ipcctrl);
+#ifndef NDEBUG
+	mem_report();
+#endif
+
+	if (p->resume_entry)
+		powerpc_upload_stub(p->resume_entry);
+
+	write32(HW_GPIO1OUT, saved_out);
+	write32(HW_GPIO1DIR, saved_dir);
+	write32(HW_GPIO1ENABLE, saved_enable);
+	write32(HW_GPIO1OWNER, saved_owner);
+
+	if (p->resume_entry) {
+		powerpc_reset_nodelay();
+		/* FIXME */
+		write32(HW_ARMIRQFLAG, IRQF_PIRST);
+		irq_enable(IRQ_PIRST);
+	}
+	irq_restore(cookie);
+	return reason;
+}

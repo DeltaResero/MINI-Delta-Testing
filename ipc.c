@@ -28,6 +28,7 @@ Copyright (C) 2009		John Kelley <wiidev@kelley.ca>
 #include "boot2.h"
 #include "powerpc.h"
 #include "panic.h"
+#include "suspend.h"
 
 #define MINI_VERSION_MAJOR 1
 #define MINI_VERSION_MINOR 3
@@ -151,6 +152,30 @@ static u32 process_slow(volatile ipc_request *req)
 					break;
 				default:
 					gecko_printf("IPC: unknown SLOW SYS request %04x\n", req->req);
+			}
+			break;
+		case IPC_DEV_PM:
+			switch(req->req) {
+				case IPC_PM_SUPPORTED:
+					ipc_post(req->code, req->tag, 2, IPC_PM_MAGIC, IPC_PM_VERSION);
+					break;
+				case IPC_PM_SUSPEND:
+					{
+						/* args: wake events, timeout seconds, timeout ms | options << 16,
+						 * resume entry; the rest is reserved */
+						struct suspend_params sp = {
+							.wake_events = req->args[0],
+							.timeout = { req->args[1], req->args[2] & 0xffff },
+							.options = req->args[2] >> 16,
+							.resume_entry = req->args[3],
+						};
+						u32 reason = suspend_enter(&sp);
+
+						ipc_post(req->code, req->tag, 1, reason);
+					}
+					break;
+				default:
+					gecko_printf("IPC: unknown SLOW PM request %04x\n", req->req);
 			}
 			break;
 		case IPC_DEV_NAND:

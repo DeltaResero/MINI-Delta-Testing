@@ -42,7 +42,7 @@ void powerpc_upload_stub(u32 entry)
 	for (i = 6; i < 0x10; ++i)
 		write32(EXI_BOOT_BASE + 4 * i, 0);
 
-	set32(HW_DIFLAGS, DIFLAGS_BOOT_CODE);
+	set32(HW_COMPAT, HW_COMPAT_PPCBOOT);
 	set32(HW_AHBPROT, 0xFFFFFFFF);
 }
 
@@ -54,7 +54,7 @@ void powerpc_hang(void)
 	udelay(100);
 }
 
-void powerpc_reset(void)
+void powerpc_reset_nodelay(void)
 {
 	gecko_printf("disabling ENAHBIOPI now...\n");
 	clear32(HW_AIPPROT, AIPPROT_ENAHBIOPI);
@@ -66,6 +66,11 @@ void powerpc_reset(void)
 	set32(HW_RESETS, 0x20);
 	udelay(100);
 	set32(HW_RESETS, 0x10);
+}
+
+void powerpc_reset(void)
+{
+	powerpc_reset_nodelay();
 	udelay(100000);
 	set32(HW_AIPPROT, AIPPROT_ENAHBIOPI);
 }
