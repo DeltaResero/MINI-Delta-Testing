@@ -131,7 +131,7 @@ static void idle_prep(void)
 	write32(HW_IFPOWER, IDLE_IFPOWER);
 }
 
-/* switch to 81MHz clock */
+/* switch back from 81MHz clock to 243MHz clock */
 static void switch_clocks(void)
 {
 	u32 major = (read32(HW_VERSION) >> 4) & 0xf;
