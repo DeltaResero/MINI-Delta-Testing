@@ -183,6 +183,14 @@ void memcpy8(void *dst, void *src, u32 size);
 
 void hexdump(const void *d, int len);
 int sprintf(char *str, const char *fmt, ...);
+
+extern u32 curSysClk;
+#define KHZ 1000
+#define MHZ 1000000
+#define TIMER_DIVISOR		128
+#define TIMER_HZ		(curSysClk / TIMER_DIVISOR)
+#define TIMER_TICKS_PER_MS	(TIMER_HZ / KHZ)
+
 void udelay(u32 d);
 void panic(u8 v);
 

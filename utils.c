@@ -58,7 +58,7 @@ int sprintf(char *buffer, const char *fmt, ...)
 void udelay(u32 d)
 {
 	// should be good to max .2% error
-	u32 ticks = d * 19 / 10;
+	u32 ticks = (((curSysClk / TIMER_DIVISOR) / 2000) * d) / 500;
 
 	if(ticks < 2)
 		ticks = 2;

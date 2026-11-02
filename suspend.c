@@ -32,8 +32,16 @@ Copyright (C) 2026 		Techflash
 #define IDLE_IOPWR_CLR		(0x1 | 0x2 | 0x400 | 0x800)
 #define IOPWR_ALL		0x0fffffff
 
-#define TIMER_HZ		1898437		/* HW_TIMER: 243 MHz / 128 */
-#define TIMER_TICKS_PER_MS	1898		/* same value irq.h uses */
+u32 curSysClk = 243 * MHZ;
+/* provides FXCLK */
+static u32 curPLLSYSEXT = 0;
+/* probides main clock */
+static u32 curPLLSYS = 0;
+/* changes actually apply only after reset */
+static int wasPLLSYSEXTClkChanged = 0;
+static int wasPLLSYSClkChanged = 0;
+static int wasSYSPLLReset = 0;
+
 #define BLINK_MS		250
 
 #define POWER_DEBOUNCE_US	20000
@@ -49,7 +57,8 @@ static void led(int on)
 }
 
 #ifndef NDEBUG
-#define DBG(...)	gecko_printf(__VA_ARGS__)
+//#define DBG(...)	gecko_printf(__VA_ARGS__)
+#define DBG(...)	(void)0
 
 /* Debug check that memory really did come through untouched: checksum MEM1
  * and the part of MEM2 below MINI's own area in 1 MB blocks, before and after. */
@@ -59,6 +68,77 @@ static void led(int on)
 #define SUM_BLOCKS	(MEM1_BLOCKS + MEM2_MAXBLOCKS)
 extern char __mem2_area_start[];
 static u32 sums[SUM_BLOCKS];
+
+
+#define SYS_CLK_SRC_DSKPLL 0
+#define SYS_CLK_SRC_FXCLK  1
+
+#define DSKPLL_SRC_NONE      -1
+#define DSKPLL_SRC_SYSPLL    0
+#define DSKPLL_SRC_SYSPLLEXT 1
+
+/* from Rairii's WiiOverclock repo */
+#define EXT_CLK 27000000ull
+#define CALC_CLK_HW(ref, fb, div) ((u32)(EXT_CLK * ((((fb) + 1) * 2) / ((ref) + 1))  / (div)))
+#define CALC_CLK_BW(ref, fb, div) ((u32)(EXT_CLK * ((fb)) / ((ref)+1) / ((div)/2) / 0x10000))
+
+/* for Bollywood, multiply by 2 for Hollywood */
+#define CLKDIV_81MHZ 0x18
+#define CLKDIV_162MHZ 0x0c
+#define CLKDIV_243MHZ 0x08
+
+/* this is not fully accurate but it is cheap */
+static void recalc_clocks(void)
+{
+	u32 clocks, resets, pllsys, pllsysext, major, syspllRef, syspllFb, syspllDiv, syspllExtDiv, dskpllDiv, div;
+	int bollywood, sysClkSrc, dskpllSrc;
+
+	resets = read32(HW_RESETS);
+	clocks = read32(HW_CLOCKS);
+	pllsys = read32(HW_PLLSYS); /* defaults to 243MHz, drives main clock */
+	pllsysext = read32(HW_PLLSYSEXT); /* defaults to 162MHz, drives FXCLK */
+	major = (read32(HW_VERSION) >> 4) & 0xf;
+	bollywood = major >= 2;
+
+	/* determine sources */
+	sysClkSrc = ((clocks & HW_CLOCKS_FX) == HW_CLOCKS_FX) ? SYS_CLK_SRC_FXCLK : SYS_CLK_SRC_DSKPLL;
+	dskpllSrc = ((clocks & HW_CLOCKS_SPEED) == HW_CLOCKS_SPEED) ? DSKPLL_SRC_SYSPLLEXT : DSKPLL_SRC_SYSPLL;
+
+	/* determine active clock */
+
+	/* if it was changed AND reset, then the change is applied */
+	if (wasSYSPLLReset) {
+		wasPLLSYSEXTClkChanged = wasPLLSYSClkChanged = wasSYSPLLReset = 0;
+		curPLLSYSEXT = pllsysext;
+		curPLLSYS = pllsys;
+	}
+
+	/* extract register values */
+	syspllRef = (curPLLSYS >> 0) & 0x3f;
+	syspllFb = (curPLLSYS >> 6) & 0xfff;
+	syspllDiv = (curPLLSYS >> 18) & 0x1ff;
+	syspllExtDiv = curPLLSYSEXT & 0x1ff;
+
+	/* determine dskpll info based on source */
+	dskpllDiv = (dskpllSrc == DSKPLL_SRC_SYSPLL) ? syspllDiv : syspllExtDiv;
+
+	/* determine active sysclk info based on source */
+
+	/* if SYSPLL is in reset or bypassed, both clock outputs (clk_0/clk_1) become the external clock directly */
+	if (!(resets & HW_RESETS_RSTB_SYSPLL) || (pllsys & (1u << 28))) {
+		dskpllSrc = DSKPLL_SRC_NONE;
+		curSysClk = EXT_CLK;
+		div = 0;
+		goto out;
+	}
+	else
+		div = (sysClkSrc == SYS_CLK_SRC_FXCLK) ? syspllExtDiv : dskpllDiv;
+
+	curSysClk = bollywood ? CALC_CLK_BW(syspllRef, syspllFb, div) : CALC_CLK_HW(syspllRef, syspllFb, div);
+
+out:
+	DBG("new sysclk is %uMHz (sysClkSrc=%d, dskpllSrc=%d, div=%u)\n", curSysClk / MHZ, sysClkSrc, dskpllSrc, div);
+}
 
 static u32 mem2_blocks(void)
 {
@@ -112,44 +192,71 @@ static void mem_report(void)
 #define DBG(...)	do { } while (0)
 #endif
 
-/* essentially the sequence STM does */
-static void idle_prep(void)
+/* essentially the sequence WiiOverclock does mashed together with what STM does, minus some bugs */
+static void switch_clocks(u32 div0, u32 div1)
 {
+	u32 major = (read32(HW_VERSION) >> 4) & 0xf;
+	int bollywood = major >= 2;
+
+	if (!bollywood) {
+		div0 *= 2;
+		div1 *= 2;
+	}
+
+	DBG("switch_clocks entry: ");
+	recalc_clocks();
+
 	set32(HW_CLOCKS, HW_CLOCKS_FX);
 	udelay(2);
+
 	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
 	udelay(10);
-	set32(HW_PLLDSK, 1 << 6);
-	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
-	udelay(20);
+	clear32(HW_RESETS, HW_RESETS_NLCKB_SYSPLL);
+	udelay(2);
 
+	mask32(HW_PLLSYS, 0x07fc0000, div0 << 18);
+	//mask32(HW_PLLSYSEXT, 0x1ff, div1);
+	wasPLLSYSClkChanged = 1;
+	udelay(20000);
+
+	clear32(HW_RESETS, HW_RESETS_RSTB_SYSPLL);
+	udelay(2);
+	set32(HW_RESETS, HW_RESETS_RSTB_SYSPLL);
+	udelay(2);
+	set32(HW_RESETS, HW_RESETS_NLCKB_SYSPLL);
+	udelay(2);
+	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(10);
+	wasSYSPLLReset = 1;
+
+	clear32(HW_CLOCKS, HW_CLOCKS_FX);
+}
+
+static void do_suspend(void)
+{
+	DBG("do_suspend entry: ");
+	recalc_clocks();
+	switch_clocks(CLKDIV_81MHZ, CLKDIV_162MHZ);
 	udelay(500);
 
 	set32(HW_BOOT0, 1 << 13);
 	clear32(HW_IOPWRCTRL, IDLE_IOPWR_CLR);
 
 	write32(HW_IFPOWER, IDLE_IFPOWER);
+	//DBG("do_suspend exit: ");
+	//recalc_clocks();
 }
 
-/* switch back from 81MHz clock to 243MHz clock */
-static void switch_clocks(void)
+static void do_resume(void)
 {
-	u32 major = (read32(HW_VERSION) >> 4) & 0xf;
-	int bollywood = major >= 2;
-
-	set32(HW_CLOCKS, HW_CLOCKS_FX);
-	udelay(2);
-	mask32(HW_PLLSYS, 0x07fc0000, (bollywood ? 0x08 : 0x10) << 18);
-	mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? 0x0c : 0x18);
-	udelay(20000);
-	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
-	udelay(10);
-	clear32(HW_PLLDSK, 0x40);
-	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
-	udelay(2);
+	DBG("do_resume entry: ");
+	recalc_clocks();
+	switch_clocks(CLKDIV_243MHZ, CLKDIV_162MHZ);
 	clear32(HW_BOOT0, 0x4000 | 0x2000);
 	udelay(2);
 	clear32(HW_CLOCKS, HW_CLOCKS_FX);
+	DBG("switch_clocks exit: ");
+	recalc_clocks();
 }
 
 static void power_arm(void)
@@ -185,13 +292,6 @@ static int alarm_next(u32 *secs, u32 *ms)
 	}
 	else
 		return 0;
-
-	/* HW_TIMER is derived from the system clock: while FX is selected,
-	 * the system runs at 162 MHz instead of 243 MHz, so the timer ticks
-	 * at 2/3 of its normal rate
-	 */
-	if (read32(HW_CLOCKS) & HW_CLOCKS_FX)
-		ticks = ticks / 3 * 2 + (ticks % 3) * 2 / 3;
 
 	/* move the alarm first: the flag is level, and clearing it while the old
 	 * alarm still matches (like MINI's own periodic one) does nothing */
@@ -294,12 +394,22 @@ u32 suspend_enter(const struct suspend_params *p)
 	udelay(50);
 	write32(HW_RESETS, IDLE_RESETS);
 	udelay(50);
-	idle_prep();
+	DBG("suspend_enter pre-do_suspend: ");
+	/* reset state */
+	curPLLSYSEXT = read32(HW_PLLSYSEXT);
+	curPLLSYS = read32(HW_PLLSYS);
+	wasPLLSYSEXTClkChanged = wasPLLSYSClkChanged = wasSYSPLLReset = 0;
+	/* recalculate */
+	recalc_clocks();
+	do_suspend();
 	if (!(p->options & SUSPEND_OPT_KEEP_FAN))
 		clear32(HW_GPIO1OUT, GP_FAN);
 	clear32(HW_GPIO1OUT, GP_DCDC);
 	udelay(1000);
 	DBG("suspend: idle\n");
+
+	DBG("suspend_enter final idle: ");
+	recalc_clocks();
 
 	reason = wait_for_wake(p);
 
@@ -310,7 +420,9 @@ u32 suspend_enter(const struct suspend_params *p)
 	udelay(2000);
 	write32(HW_IOPWRCTRL, IOPWR_ALL);
 	udelay(2000);
-	switch_clocks();
+	do_resume();
+	DBG("suspend_enter post-do_resume: ");
+	recalc_clocks();
 	udelay(2000);
 	/* STM_Wakeup finishes with a hot reset; we release the blocks from
 	 * reset ourselves, but keep Broadway held */
