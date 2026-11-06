@@ -93,7 +93,8 @@ u32 _main(void *base)
 	irq_enable(IRQ_GPIO1);
 	irq_enable(IRQ_RSW);
 	irq_enable(IRQ_TIMER);
-	irq_enable(IRQ_PIRST);
+	// FIXME: triggers when we don't want it
+	//irq_enable(IRQ_PIRST);
 	irq_set_alarm(20, 1);
 	gecko_printf("Interrupts initialized\n");
 #endif
