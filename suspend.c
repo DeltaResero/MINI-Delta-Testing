@@ -32,15 +32,14 @@ Copyright (C) 2026 		Techflash
 #define IDLE_IOPWR_CLR		(0x1 | 0x2 | 0x400 | 0x800)
 #define IOPWR_ALL		0x0fffffff
 
+/* model of the current system clock, used for delays and the timer alarm */
 u32 curSysClk = 243 * MHZ;
-/* provides FXCLK */
-static u32 curPLLSYSEXT = 0;
-/* probides main clock */
+/*
+ * SYSPLL reference/feedback/clk_0 divider, and the feedback fraction in PLLSYSEXT, these only
+ * take effect through a SYSPLL reset
+ */
 static u32 curPLLSYS = 0;
-/* changes actually apply only after reset */
-static int wasPLLSYSEXTClkChanged = 0;
-static int wasPLLSYSClkChanged = 0;
-static int wasSYSPLLReset = 0;
+static u32 curPLLSYSEXT = 0;
 
 #define BLINK_MS		250
 
@@ -59,16 +58,9 @@ static void led(int on)
 #ifndef NDEBUG
 //#define DBG(...)	gecko_printf(__VA_ARGS__)
 #define DBG(...)	(void)0
-
-/* Debug check that memory really did come through untouched: checksum MEM1
- * and the part of MEM2 below MINI's own area in 1 MB blocks, before and after. */
-#define MEM1_BLOCKS	24
-#define MEM2_BASE	0x10000000
-#define MEM2_MAXBLOCKS	64
-#define SUM_BLOCKS	(MEM1_BLOCKS + MEM2_MAXBLOCKS)
-extern char __mem2_area_start[];
-static u32 sums[SUM_BLOCKS];
-
+#else
+#define DBG(...)	do { } while (0)
+#endif
 
 #define SYS_CLK_SRC_DSKPLL 0
 #define SYS_CLK_SRC_FXCLK  1
@@ -82,10 +74,8 @@ static u32 sums[SUM_BLOCKS];
 #define CALC_CLK_HW(ref, fb, div) ((u32)(EXT_CLK * ((((fb) + 1) * 2) / ((ref) + 1))  / (div)))
 #define CALC_CLK_BW(ref, fb, div) ((u32)(EXT_CLK * ((fb)) / ((ref)+1) / ((div)/2) / 0x10000))
 
-/* for Bollywood, multiply by 2 for Hollywood */
-#define CLKDIV_81MHZ 0x18
-#define CLKDIV_162MHZ 0x0c
-#define CLKDIV_243MHZ 0x08
+/* FX divider (PLLSYSEXT[8:0]) for 81MHz; for Bollywood, multiply by 2 for Hollywood */
+#define FXDIV_81MHZ 0x18
 
 /* this is not fully accurate but it is cheap */
 static void recalc_clocks(void)
@@ -104,20 +94,15 @@ static void recalc_clocks(void)
 	sysClkSrc = ((clocks & HW_CLOCKS_FX) == HW_CLOCKS_FX) ? SYS_CLK_SRC_FXCLK : SYS_CLK_SRC_DSKPLL;
 	dskpllSrc = ((clocks & HW_CLOCKS_SPEED) == HW_CLOCKS_SPEED) ? DSKPLL_SRC_SYSPLLEXT : DSKPLL_SRC_SYSPLL;
 
-	/* determine active clock */
-
-	/* if it was changed AND reset, then the change is applied */
-	if (wasSYSPLLReset) {
-		wasPLLSYSEXTClkChanged = wasPLLSYSClkChanged = wasSYSPLLReset = 0;
-		curPLLSYSEXT = pllsysext;
-		curPLLSYS = pllsys;
-	}
-
 	/* extract register values */
 	syspllRef = (curPLLSYS >> 0) & 0x3f;
 	syspllFb = (curPLLSYS >> 6) & 0xfff;
 	syspllDiv = (curPLLSYS >> 18) & 0x1ff;
-	syspllExtDiv = curPLLSYSEXT & 0x1ff;
+	/*
+	 * unlike the reference/feedback/clk_0 divider, the FX divider takes effect live once FX is
+	 * selected
+	 */
+	syspllExtDiv = pllsysext & 0x1ff;
 
 	/* determine dskpll info based on source */
 	dskpllDiv = (dskpllSrc == DSKPLL_SRC_SYSPLL) ? syspllDiv : syspllExtDiv;
@@ -134,11 +119,28 @@ static void recalc_clocks(void)
 	else
 		div = (sysClkSrc == SYS_CLK_SRC_FXCLK) ? syspllExtDiv : dskpllDiv;
 
-	curSysClk = bollywood ? CALC_CLK_BW(syspllRef, syspllFb, div) : CALC_CLK_HW(syspllRef, syspllFb, div);
+	/*
+	 * Bollywood's feedback is fixed point; the integer part is PLLSYS CLKF, the fraction is
+	 * PLLSYSEXT[22:9]
+	 */
+	curSysClk = bollywood ? CALC_CLK_BW(syspllRef, (syspllFb << 16) | (((curPLLSYSEXT >> 9) & 0x3fff) << 1), div)
+			      : CALC_CLK_HW(syspllRef, syspllFb, div);
 
 out:
 	DBG("new sysclk is %uMHz (sysClkSrc=%d, dskpllSrc=%d, div=%u)\n", curSysClk / MHZ, sysClkSrc, dskpllSrc, div);
 }
+
+#ifndef NDEBUG
+/*
+ * Debug check that memory really did come through untouched: checksum MEM1
+ * and the part of MEM2 below MINI's own area in 1 MB blocks, before and after
+ */
+#define MEM1_BLOCKS	24
+#define MEM2_BASE	0x10000000
+#define MEM2_MAXBLOCKS	64
+#define SUM_BLOCKS	(MEM1_BLOCKS + MEM2_MAXBLOCKS)
+extern char __mem2_area_start[];
+static u32 sums[SUM_BLOCKS];
 
 static u32 mem2_blocks(void)
 {
@@ -188,73 +190,73 @@ static void mem_report(void)
 	else
 		DBG("suspend: MEM1 and MEM2 (%u MB) intact\n", mem2_blocks());
 }
-#else
-#define DBG(...)	do { } while (0)
 #endif
 
-/* essentially the sequence WiiOverclock does mashed together with what STM does, minus some bugs */
-static void switch_clocks(u32 div0, u32 div1)
-{
-	u32 major = (read32(HW_VERSION) >> 4) & 0xf;
-	int bollywood = major >= 2;
-
-	if (!bollywood) {
-		div0 *= 2;
-		div1 *= 2;
-	}
-
-	DBG("switch_clocks entry: ");
-	recalc_clocks();
-
-	set32(HW_CLOCKS, HW_CLOCKS_FX);
-	udelay(2);
-
-	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
-	udelay(10);
-	clear32(HW_RESETS, HW_RESETS_NLCKB_SYSPLL);
-	udelay(2);
-
-	mask32(HW_PLLSYS, 0x07fc0000, div0 << 18);
-	//mask32(HW_PLLSYSEXT, 0x1ff, div1);
-	wasPLLSYSClkChanged = 1;
-	udelay(20000);
-
-	clear32(HW_RESETS, HW_RESETS_RSTB_SYSPLL);
-	udelay(2);
-	set32(HW_RESETS, HW_RESETS_RSTB_SYSPLL);
-	udelay(2);
-	set32(HW_RESETS, HW_RESETS_NLCKB_SYSPLL);
-	udelay(2);
-	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
-	udelay(10);
-	wasSYSPLLReset = 1;
-
-	clear32(HW_CLOCKS, HW_CLOCKS_FX);
-}
+/*
+ * Idle clock: put FXCLK (clk_1) at 81MHz and run the system off it
+ *
+ * TODO: the math suggests you can go lower, but 81MHz is what STM does
+ */
+static u32 saved_extdiv;
 
 static void do_suspend(void)
 {
+	int bollywood = ((read32(HW_VERSION) >> 4) & 0xf) >= 2;
+
 	DBG("do_suspend entry: ");
 	recalc_clocks();
-	switch_clocks(CLKDIV_81MHZ, CLKDIV_162MHZ);
+
+	/* change the divider while FX isn't the live clock */
+	saved_extdiv = read32(HW_PLLSYSEXT) & 0x1ff;
+	mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? FXDIV_81MHZ : FXDIV_81MHZ * 2);
+	udelay(20000);
+
+	set32(HW_CLOCKS, HW_CLOCKS_FX);
+	udelay(2);
+	/* DSKPLL follows the FX clock */
+	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(10);
+	set32(HW_PLLDSK, 1 << 6);
+	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(20);
 	udelay(500);
 
 	set32(HW_BOOT0, 1 << 13);
 	clear32(HW_IOPWRCTRL, IDLE_IOPWR_CLR);
 
 	write32(HW_IFPOWER, IDLE_IFPOWER);
-	//DBG("do_suspend exit: ");
-	//recalc_clocks();
 }
 
 static void do_resume(void)
 {
 	DBG("do_resume entry: ");
 	recalc_clocks();
-	switch_clocks(CLKDIV_243MHZ, CLKDIV_162MHZ);
+
+	/* restore the divider while FX is live */
+	set32(HW_CLOCKS, HW_CLOCKS_FX);
+	udelay(2);
+	mask32(HW_PLLSYSEXT, 0x1ff, saved_extdiv);
+	udelay(20000);
+	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(10);
+	clear32(HW_PLLDSK, 0x40);
+	set32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
+	udelay(2);
+
 	clear32(HW_BOOT0, 0x4000 | 0x2000);
 	udelay(2);
 	clear32(HW_CLOCKS, HW_CLOCKS_FX);
+
+	/*
+	 * The clock change leaves the MEM1 controller out of step, pulsing reset
+	 * brings it back, the contents survive
+	 * TODO: this is really sketchy
+	 */
+	clear32(HW_RESETS, HW_RESETS_RSTB_MEMRSTB2);
+	udelay(100);
+	set32(HW_RESETS, HW_RESETS_RSTB_MEMRSTB2);
+	udelay(10);
+
 	DBG("switch_clocks exit: ");
 	recalc_clocks();
 }
@@ -398,7 +400,6 @@ u32 suspend_enter(const struct suspend_params *p)
 	/* reset state */
 	curPLLSYSEXT = read32(HW_PLLSYSEXT);
 	curPLLSYS = read32(HW_PLLSYS);
-	wasPLLSYSEXTClkChanged = wasPLLSYSClkChanged = wasSYSPLLReset = 0;
 	/* recalculate */
 	recalc_clocks();
 	do_suspend();
