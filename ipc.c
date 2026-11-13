@@ -231,6 +231,23 @@ void ipc_enqueue_slow(u8 device, u16 req, u32 num_args, ...)
 	slow_queue_tail = (slow_queue_tail+1)&(IPC_SLOW_SIZE-1);
 }
 
+void ipc_drop_slow(u8 device)
+{
+	u32 cookie = irq_kill();
+	u16 i = slow_queue_head, out = slow_queue_head;
+
+	while (i != slow_queue_tail) {
+		if (slow_queue[i].device != device) {
+			if (out != i)
+				slow_queue[out] = slow_queue[i];
+			out = (out + 1) & (IPC_SLOW_SIZE - 1);
+		}
+		i = (i + 1) & (IPC_SLOW_SIZE - 1);
+	}
+	slow_queue_tail = out;
+	irq_restore(cookie);
+}
+
 static void process_in(void)
 {
 	volatile ipc_request *req = &in_queue[in_head];

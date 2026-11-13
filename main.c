@@ -22,6 +22,7 @@ Copyright (C) 2009		John Kelley <wiidev@kelley.ca>
 #include "ff.h"
 #include "panic.h"
 #include "powerpc_elf.h"
+#include "powerpc.h"
 #include "irq.h"
 #include "ipc.h"
 #include "exception.h"
@@ -55,6 +56,12 @@ Copyright (C) 2009		John Kelley <wiidev@kelley.ca>
 #define MEMBOOT_RSRVD1_PTR (*(u32 *)0xFFFFF8)
 #define MEMBOOT_RSRVD2_PTR (*(u32 *)0xFFFFFC)
 
+// set to READY_MAGIC once MINI is done logging and about to enter the IPC mainloop,
+// so that NPLL knows when it's safe to start logging itself without interleaving
+#define READY_MAGIC_PTR    MEMBOOT_RSRVD1_PTR
+// 'MRDY' - Mini ReaDY
+#define READY_MAGIC 0x4D524459
+
 // static pointer to where the ELF should live, *could* make this configurable,
 // but the RAM size is so small anyways that it's not like there's really much of a
 // choice on where it could go in the first place...
@@ -68,7 +75,17 @@ u32 _main(void *base)
 	FRESULT fres;
 	int res;
 	u32 vector;
+#ifdef FOR_NPLL
+	/* set only when the payload is NPLL, so other payloads get stock behavior */
+	int npll_payload = 0;
+#endif
 	(void)base;
+
+#ifdef FOR_NPLL
+	/* clear any stale ready flag, Broadway can't be running yet or is being reloaded */
+	READY_MAGIC_PTR = 0;
+	dc_flushrange((void *)&READY_MAGIC_PTR, 4);
+#endif
 
 	gecko_init();
 	gecko_printf("mini %s loading\n", git_version);
@@ -126,6 +143,10 @@ u32 _main(void *base)
 	else if (BOOT_MAGIC_PTR == NO_RESET_MAGIC) {
 #endif
 		gecko_printf("Detected no-reset magic, not resetting Broadway\n");
+#ifdef FOR_NPLL
+		/* only NPLL requests this when reloading MINI */
+		npll_payload = 1;
+#endif
 		goto success;
 	}
 
@@ -141,7 +162,16 @@ u32 _main(void *base)
 	}
 
 	gecko_printf("Trying to boot: " NPLL_ELF_FILE "\n");
+#ifdef FOR_NPLL
+	powerpc_fast_start = 1;
+#endif
 	res = powerpc_boot_file(NPLL_ELF_FILE);
+#ifdef FOR_NPLL
+	/* don't leak into anything the payload asks us to boot later */
+	powerpc_fast_start = 0;
+	if (!res)
+		npll_payload = 1;
+#endif
 	if (!res)
 		goto success;
 
@@ -182,6 +212,17 @@ memboot:
 
 success:
 	gecko_printf("Boot success - going into IPC mainloop...\n");
+#ifdef FOR_NPLL
+	if (npll_payload) {
+		/* we don't care about MINI's SD driver, and it stalls our reload request on the slowqueue, so kill it now */
+		sdhc_exit();
+		ipc_drop_slow(IPC_DEV_SDHC);
+
+		/* last bit of logging is done, tell NPLL it can use the Gecko too */
+		READY_MAGIC_PTR = READY_MAGIC;
+		dc_flushrange((void *)&READY_MAGIC_PTR, 4);
+	}
+#endif
 	vector = ipc_process_slow();
 	gecko_printf("IPC mainloop done!\n");
 	gecko_printf("Shutting down IPC...\n");

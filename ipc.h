@@ -148,5 +148,8 @@ u32  ipc_process_slow(void);
 // Enqueues a request in the slow in_queue, use this in IRQ context only.
 void ipc_enqueue_slow(u8 device, u16 req, u32 num_args, ...);
 
+// Drops any not-yet-processed slow requests for the given device.
+void ipc_drop_slow(u8 device);
+
 #endif
 

@@ -68,9 +68,16 @@ void powerpc_reset_nodelay(void)
 	set32(HW_RESETS, 0x10);
 }
 
+int powerpc_fast_start = 0;
+
 void powerpc_reset(void)
 {
 	powerpc_reset_nodelay();
+
+	/* skip it if we're going fast */
+	if (powerpc_fast_start)
+		return;
+
 	udelay(100000);
 	set32(HW_AIPPROT, AIPPROT_ENAHBIOPI);
 }

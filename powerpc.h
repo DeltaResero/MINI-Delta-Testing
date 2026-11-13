@@ -18,6 +18,10 @@ void powerpc_upload_stub(u32 entry);
 void powerpc_hang(void);
 void powerpc_reset_nodelay(void);
 void powerpc_reset(void);
+
+// When set, powerpc_reset() returns immediately instead of holding ENAHBIOPI
+// off for 100ms; only for payloads that enable ENAHBIOPI themselves (NPLL).
+extern int powerpc_fast_start;
 void powerpc_ipc(volatile ipc_request *req);
 
 #endif
