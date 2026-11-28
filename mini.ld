@@ -75,6 +75,14 @@ SECTIONS
 		. = ALIGN(4);
 	} >sram
 
+	/* work buffers that don't need clearing, in the SRAM left over after the code */
+	.sramwork (NOLOAD) :
+	{
+		. = ALIGN(32);
+		*(.bss.sramwork)
+		. = ALIGN(32);
+	} >sram
+
 	.rodata :
 	{
 		*(.rodata)
