@@ -29,6 +29,7 @@ Copyright (C) 2009		John Kelley <wiidev@kelley.ca>
 #include "powerpc.h"
 #include "panic.h"
 #include "suspend.h"
+#include "recovery.h"
 
 #define MINI_VERSION_MAJOR 1
 #define MINI_VERSION_MINOR 3
@@ -162,16 +163,31 @@ static u32 process_slow(volatile ipc_request *req)
 				case IPC_PM_SUSPEND:
 					{
 						/* args: wake events, timeout seconds, timeout ms | options << 16,
-						 * resume entry; the rest is reserved */
+						 * resume entry, then for training only: idle FX divider and
+						 * one-shot recovery map */
 						struct suspend_params sp = {
 							.wake_events = req->args[0],
 							.timeout = { req->args[1], req->args[2] & 0xffff },
 							.options = req->args[2] >> 16,
 							.resume_entry = req->args[3],
+							.idle_fxdiv = req->args[4],
+							.recovery_map = req->args[5],
 						};
 						u32 reason = suspend_enter(&sp);
 
-						ipc_post(req->code, req->tag, 1, reason);
+						ipc_post(req->code, req->tag, 3, reason,
+							 suspend_fixed, suspend_uncorrectable);
+					}
+					break;
+				case IPC_PM_LOAD_MEM1MAP:
+					ipc_post(req->code, req->tag, 1, recovery_load(req->args[0]));
+					break;
+				case IPC_PM_IS_MEM1MAP_LOADED:
+					{
+						u32 method, count, fxdiv;
+						int loaded = recovery_loaded(&method, &count, &fxdiv);
+
+						ipc_post(req->code, req->tag, 4, loaded, method, count, fxdiv);
 					}
 					break;
 				default:

@@ -18,6 +18,7 @@ Copyright (C) 2026 		Techflash
 #include "suspend.h"
 #include "irq.h"
 #include "memory.h"
+#include "recovery.h"
 
 #ifndef BIT
 #define BIT(n) (1u << (n))
@@ -74,8 +75,6 @@ static void led(int on)
 #define CALC_CLK_HW(ref, fb, div) ((u32)(EXT_CLK * ((((fb) + 1) * 2) / ((ref) + 1))  / (div)))
 #define CALC_CLK_BW(ref, fb, div) ((u32)(EXT_CLK * ((fb)) / ((ref)+1) / ((div)/2) / 0x10000))
 
-/* FX divider (PLLSYSEXT[8:0]) for 81MHz; for Bollywood, multiply by 2 for Hollywood */
-#define FXDIV_81MHZ 0x18
 
 /* this is not fully accurate but it is cheap */
 static void recalc_clocks(void)
@@ -198,6 +197,25 @@ static void mem_report(void)
  * TODO: the math suggests you can go lower, but 81MHz is what STM does
  */
 static u32 saved_extdiv;
+/* FX divider (PLLSYSEXT[8:0]) while idle; for Bollywood, multiply by 2 for Hollywood */
+static u32 idle_fxdiv = PM_IDLE_DIV_81MHZ;
+u32 suspend_fixed, suspend_uncorrectable;
+
+static u16 stock_refresh;
+
+/* pause refresh to prevent massive blocks of corruption if we lose the race */
+static void refresh_pause(void)
+{
+	write16(MEM_REFRESH, 0);
+	/* let a refresh already under way finish */
+	udelay(2);
+}
+
+static void refresh_unpause(void)
+{
+	udelay(2);
+	write16(MEM_REFRESH, stock_refresh);
+}
 
 static void do_suspend(void)
 {
@@ -208,11 +226,13 @@ static void do_suspend(void)
 
 	/* change the divider while FX isn't the live clock */
 	saved_extdiv = read32(HW_PLLSYSEXT) & 0x1ff;
-	mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? FXDIV_81MHZ : FXDIV_81MHZ * 2);
+	mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? idle_fxdiv : idle_fxdiv * 2);
 	udelay(20000);
 
+	stock_refresh = read16(MEM_REFRESH);
+	refresh_pause();
 	set32(HW_CLOCKS, HW_CLOCKS_FX);
-	udelay(2);
+	refresh_unpause();
 	/* DSKPLL follows the FX clock */
 	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
 	udelay(10);
@@ -235,7 +255,9 @@ static void do_resume(void)
 	/* restore the divider while FX is live */
 	set32(HW_CLOCKS, HW_CLOCKS_FX);
 	udelay(2);
+	refresh_pause();
 	mask32(HW_PLLSYSEXT, 0x1ff, saved_extdiv);
+	refresh_unpause();
 	udelay(20000);
 	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
 	udelay(10);
@@ -244,18 +266,24 @@ static void do_resume(void)
 	udelay(2);
 
 	clear32(HW_BOOT0, 0x4000 | 0x2000);
-	udelay(2);
+
+	/* FIXME: udelay is wrong here, using longer delay to compensate */
+	udelay(1500);
+	refresh_pause();
 	clear32(HW_CLOCKS, HW_CLOCKS_FX);
+	refresh_unpause();
 
 	/*
 	 * The clock change leaves the MEM1 controller out of step, pulsing reset
 	 * brings it back, the contents survive
 	 * TODO: this is really sketchy
 	 */
+	refresh_pause();
 	clear32(HW_RESETS, HW_RESETS_RSTB_MEMRSTB2);
 	udelay(100);
 	set32(HW_RESETS, HW_RESETS_RSTB_MEMRSTB2);
 	udelay(10);
+	refresh_unpause();
 
 	DBG("switch_clocks exit: ");
 	recalc_clocks();
@@ -354,11 +382,38 @@ u32 suspend_enter(const struct suspend_params *p)
 	u32 saved_fiq = read32(HW_ARMFIQMASK);
 	u32 saved_ipcctrl;
 	u32 cookie, reason;
+	int downclock;
 
 	if (!p->wake_events || (p->wake_events & ~SUSPEND_WAKE_KNOWN)) {
 		DBG("suspend: bad wake events %08x\n", p->wake_events);
 		return SUSPEND_WOKE_INVALID;
 	}
+
+	/*
+	 * Only slow the clocks down if training has said which one is safe here, or
+	 * the training itself is asking
+	 */
+	if (p->idle_fxdiv) {
+		if (!recovery_fxdiv_valid(p->idle_fxdiv) || !recovery_load_once(p->recovery_map)) {
+			DBG("suspend: bad idle divider or recovery map\n");
+			return SUSPEND_WOKE_INVALID;
+		}
+		idle_fxdiv = p->idle_fxdiv;
+		downclock = 1;
+	}
+	else if (p->options & SUSPEND_OPT_DOWNCLOCK) {
+		if (!recovery_loaded(NULL, NULL, &idle_fxdiv)) {
+			DBG("suspend: downclock asked for without a MEM1 map\n");
+			return SUSPEND_WOKE_INVALID;
+		}
+		downclock = 1;
+	}
+	else
+		downclock = 0;
+
+	recovery_arm(downclock);
+	suspend_fixed = 0;
+	suspend_uncorrectable = 0;
 
 	cookie = irq_kill();
 
@@ -378,7 +433,8 @@ u32 suspend_enter(const struct suspend_params *p)
 	clear32(HW_GPIO1OWNER, GP_SLOTLED | GP_DCDC);
 	set32(HW_GPIO1DIR, GP_SLOTLED);
 	set32(HW_GPIO1ENABLE, GP_SLOTLED);
-	led(0);
+	/* show the idle state already, so a solid LED doesn't blip off on the way in */
+	led(!!(p->options & (SUSPEND_OPT_LED_ON | SUSPEND_OPT_LED_BLINK)));
 
 	/* resetting Broadway raises the PI reset IRQ (??), whose handler would
 	 * reset the whole system: keep it masked while Broadway is held */
@@ -392,7 +448,11 @@ u32 suspend_enter(const struct suspend_params *p)
 	powerpc_hang();
 	set32(HW_AIPPROT, AIPPROT_ENAHBIOPI); /* just in case */
 
-	set32(HW_BOOT0, 1 << 14);
+	/* MEM1 is final now, and still at full speed */
+	recovery_save();
+
+	if (downclock)
+		set32(HW_BOOT0, 1 << 14);
 	udelay(50);
 	write32(HW_RESETS, IDLE_RESETS);
 	udelay(50);
@@ -402,7 +462,9 @@ u32 suspend_enter(const struct suspend_params *p)
 	curPLLSYS = read32(HW_PLLSYS);
 	/* recalculate */
 	recalc_clocks();
-	do_suspend();
+	/* without downclocking, clocks and their power gating are left alone entirely */
+	if (downclock)
+		do_suspend();
 	if (!(p->options & SUSPEND_OPT_KEEP_FAN))
 		clear32(HW_GPIO1OUT, GP_FAN);
 	clear32(HW_GPIO1OUT, GP_DCDC);
@@ -417,11 +479,13 @@ u32 suspend_enter(const struct suspend_params *p)
 	/* wake back up */
 	set32(HW_GPIO1OUT, GP_DCDC);
 	udelay(250000);
-	write32(HW_IFPOWER, saved_ifpower);
-	udelay(2000);
-	write32(HW_IOPWRCTRL, IOPWR_ALL);
-	udelay(2000);
-	do_resume();
+	if (downclock) {
+		write32(HW_IFPOWER, saved_ifpower);
+		udelay(2000);
+		write32(HW_IOPWRCTRL, IOPWR_ALL);
+		udelay(2000);
+		do_resume();
+	}
 	DBG("suspend_enter post-do_resume: ");
 	recalc_clocks();
 	udelay(2000);
@@ -430,6 +494,9 @@ u32 suspend_enter(const struct suspend_params *p)
 	write32(HW_RESETS, (saved_resets & ~(HW_RESETS_RSTB_CPU | HW_RESETS_SRSTB_CPU)) | (read32(HW_RESETS) & (HW_RESETS_RSTB_CPU | HW_RESETS_SRSTB_CPU)));
 	udelay(2000);
 	set32(HW_GPIO1OUT, GP_FAN);
+
+	/* repair MEM1 before anything else gets to see it */
+	recovery_restore(&suspend_fixed, &suspend_uncorrectable);
 
 	/* the interrupt controller may have lost its state while powered down */
 	write32(HW_ARMIRQMASK, saved_irqmask & ~IRQF_PIRST);

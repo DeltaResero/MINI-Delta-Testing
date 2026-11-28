@@ -101,9 +101,13 @@ Copyright (C) 2009		John Kelley <wiidev@kelley.ca>
 
 #define IPC_PM_SUPPORTED	0x0000
 #define IPC_PM_SUSPEND		0x0001
+/* args: physical address of a struct pm_recovery_map, 0 unloads; reply: 1 if accepted */
+#define IPC_PM_LOAD_MEM1MAP	0x0002
+/* reply: loaded, method, count, idle FX divider */
+#define IPC_PM_IS_MEM1MAP_LOADED 0x0003
 
 #define IPC_PM_MAGIC		0x574c6e78 /* ASCII 'WLnx' */
-#define IPC_PM_VERSION		0x00010000
+#define IPC_PM_VERSION		0x00010003
 
 #define IPC_PPC_BOOT	0x0000
 #define IPC_PPC_BOOT_FILE 0x0001
