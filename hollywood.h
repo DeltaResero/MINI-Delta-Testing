@@ -204,6 +204,7 @@ Copyright (C) 2008, 2009	John Kelley <wiidev@kelley.ca>
 /* MEMORY CONTROLLER Registers */
 
 #define		MEM_REG_BASE		0xd8b4000
+#define		MEM_REFRESH		(MEM_REG_BASE+0x026)
 #define		MEM_PROT		(MEM_REG_BASE+0x20a)
 #define		MEM_PROT_START		(MEM_REG_BASE+0x20c)
 #define		MEM_PROT_END		(MEM_REG_BASE+0x20e)
