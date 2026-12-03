@@ -32,7 +32,7 @@ endif
 
 $(BUILDDIR)/%.o: %.c
 	@echo "  COMPILE   $<"
-	@mkdir -p $(DEPDIR)
+	@mkdir -p $(DEPDIR) $(@D)
 	@$(CC) $(CFLAGS) $(DEFINES) -Wp,-MMD,$(DEPDIR)/$(*F).d,-MQ,"$@",-MP -c $< -o $@
 
 $(BUILDDIR)/%.o: %.s
@@ -48,7 +48,7 @@ $(BUILDDIR)/%.o: %.S
 clean:
 	rm -rf $(DEPDIR)
 	rm -f $(TARGET) $(TARGET).map $(BUILD_OBJS)
-	-@rmdir $(BUILDDIR) 2>/dev/null || true
+	-@find $(BUILDDIR) -depth -type d -empty -delete 2>/dev/null || true
 
 define bin2o
 	@echo "  BIN2S     $(notdir $<)"

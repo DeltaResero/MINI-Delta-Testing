@@ -26,11 +26,14 @@ ELFLOADER = $(ELFLOADER_BUILDDIR)/elfloader.bin
 MAKEBIN = $(CURDIR)/makebin.py
 CFLAGS += -I $(BUILDDIR)
 
+# FatFs, ChaN's FAT file system module (elm-chan.org/fsw/ff), with MINI's settings in ffconf.h
+CFLAGS += -I fatfs
+
 TARGET = $(BUILDDIR)/armboot-sym.elf
 TARGET_STRIPPED = $(BUILDDIR)/armboot.elf
 TARGET_BIN = armboot.bin
 OBJS = start.o main.o ipc.o vsprintf.o string.o gecko.o memory.o memory_asm.o \
-	utils_asm.o utils.o ff.o ffsystem.o diskio.o sdhc.o \
+	utils_asm.o utils.o fatfs/ff.o fatfs/ffsystem.o diskio.o sdhc.o \
 	powerpc_elf.o powerpc.o panic.o irq.o irq_asm.o exception.o \
 	exception_asm.o suspend.o recovery.o seeprom.o crypto.o nand.o boot2.o ldhack.o sdmmc.o
 
