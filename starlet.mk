@@ -5,6 +5,9 @@ endif
 ARM_TOOLCHAIN_PREFIX ?= armeb-eabi-
 override PREFIX = $(WIIDEV)/bin/$(ARM_TOOLCHAIN_PREFIX)
 
+# where everything the build makes goes, apart from the final armboot.bin
+BUILDDIR ?= build
+
 CFLAGS = -mbig-endian -mcpu=arm926ej-s
 CFLAGS += -fomit-frame-pointer -ffunction-sections
 CFLAGS += -Wall -Wextra -Os -pipe -I . -isystem . -std=gnu99

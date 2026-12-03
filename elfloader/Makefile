@@ -4,8 +4,8 @@ CFLAGS += -fpic
 LDSCRIPT = stub.ld
 LIBS = -lgcc
 
-TARGET = elfloader.elf
-TARGET_BIN = elfloader.bin
+TARGET = $(BUILDDIR)/elfloader.elf
+TARGET_BIN = $(BUILDDIR)/elfloader.bin
 OBJS = start.o stub.o string.o utils.o
 
 include ../common.mk

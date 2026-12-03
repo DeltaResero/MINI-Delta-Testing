@@ -20,11 +20,14 @@ CFLAGS += -DCAN_HAZ_IPC
 LDSCRIPT = mini.ld
 LIBS = -lgcc
 
-ELFLOADER = elfloader/elfloader.bin
+# elfloader builds into a folder of its own under ours
+ELFLOADER_BUILDDIR = $(abspath $(BUILDDIR))/elfloader
+ELFLOADER = $(ELFLOADER_BUILDDIR)/elfloader.bin
 MAKEBIN = $(CURDIR)/makebin.py
+CFLAGS += -I $(BUILDDIR)
 
-TARGET = armboot-sym.elf
-TARGET_STRIPPED = armboot.elf
+TARGET = $(BUILDDIR)/armboot-sym.elf
+TARGET_STRIPPED = $(BUILDDIR)/armboot.elf
 TARGET_BIN = armboot.bin
 OBJS = start.o main.o ipc.o vsprintf.o string.o gecko.o memory.o memory_asm.o \
 	utils_asm.o utils.o ff.o ffsystem.o diskio.o sdhc.o \
@@ -35,7 +38,7 @@ include common.mk
 
 all: $(TARGET_BIN)
 
-main.o: main.c git_version.h
+$(BUILDDIR)/main.o: main.c $(BUILDDIR)/git_version.h
 
 $(TARGET_STRIPPED): $(TARGET)
 	@echo  "STRIP	$@"
@@ -48,16 +51,18 @@ $(TARGET_BIN): $(TARGET_STRIPPED) $(ELFLOADER)
 upload: $(TARGET_BIN)
 	@$(WIIDEV)/bin/bootmii -a $<
 
-git_version.h: describesimple.sh
+$(BUILDDIR)/git_version.h: describesimple.sh
 	@echo "  GITVER    $@"
-	@echo 'const char git_version[] = "'`./describesimple.sh`'";' > git_version.h
+	@mkdir -p $(@D)
+	@echo 'const char git_version[] = "'`./describesimple.sh`'";' > $@
 
 clean: myclean
 
 $(ELFLOADER):
-	@$(MAKE) -C elfloader
+	@$(MAKE) -C elfloader BUILDDIR=$(ELFLOADER_BUILDDIR)
 
+# elfloader's folder goes first, so common.mk's clean can remove ours
 myclean:
-	-rm -f $(TARGET) $(TARGET_STRIPPED) $(TARGET_BIN) git_version.h
-	@$(MAKE) -C elfloader clean
+	@$(MAKE) -C elfloader clean BUILDDIR=$(ELFLOADER_BUILDDIR)
+	-rm -f $(TARGET) $(TARGET_STRIPPED) $(TARGET_BIN) $(BUILDDIR)/git_version.h
 

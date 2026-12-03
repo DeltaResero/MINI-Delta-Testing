@@ -1,3 +1,5 @@
+/build/
+/elfloader/build/
 git_version.h
 *.d
 *.bin
