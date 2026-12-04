@@ -57,8 +57,7 @@ static void led(int on)
 }
 
 #ifndef NDEBUG
-//#define DBG(...)	gecko_printf(__VA_ARGS__)
-#define DBG(...)	(void)0
+#define DBG(...)	gecko_printf(__VA_ARGS__)
 #else
 #define DBG(...)	do { } while (0)
 #endif
