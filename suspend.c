@@ -199,6 +199,8 @@ static void mem_report(void)
 static u32 saved_extdiv;
 /* FX divider (PLLSYSEXT[8:0]) while idle; for Bollywood, multiply by 2 for Hollywood */
 static u32 idle_fxdiv = PM_IDLE_DIV_81MHZ;
+/* whether to change the FX divider at all; without a MEM1 map that is unsafe */
+static int change_fxdiv;
 u32 suspend_fixed, suspend_uncorrectable;
 
 static u16 stock_refresh;
@@ -226,8 +228,10 @@ static void do_suspend(void)
 
 	/* change the divider while FX isn't the live clock */
 	saved_extdiv = read32(HW_PLLSYSEXT) & 0x1ff;
-	mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? idle_fxdiv : idle_fxdiv * 2);
-	udelay(20000);
+	if (change_fxdiv) {
+		mask32(HW_PLLSYSEXT, 0x1ff, bollywood ? idle_fxdiv : idle_fxdiv * 2);
+		udelay(20000);
+	}
 
 	stock_refresh = read16(MEM_REFRESH);
 	refresh_pause();
@@ -255,10 +259,12 @@ static void do_resume(void)
 	/* restore the divider while FX is live */
 	set32(HW_CLOCKS, HW_CLOCKS_FX);
 	udelay(2);
-	refresh_pause();
-	mask32(HW_PLLSYSEXT, 0x1ff, saved_extdiv);
-	refresh_unpause();
-	udelay(20000);
+	if (change_fxdiv) {
+		refresh_pause();
+		mask32(HW_PLLSYSEXT, 0x1ff, saved_extdiv);
+		refresh_unpause();
+		udelay(20000);
+	}
 	clear32(HW_RESETS, HW_RESETS_RSTB_DSKPLL);
 	udelay(10);
 	clear32(HW_PLLDSK, 0x40);
@@ -451,8 +457,7 @@ u32 suspend_enter(const struct suspend_params *p)
 	/* MEM1 is final now, and still at full speed */
 	recovery_save();
 
-	if (downclock)
-		set32(HW_BOOT0, 1 << 14);
+	set32(HW_BOOT0, 1 << 14);
 	udelay(50);
 	write32(HW_RESETS, IDLE_RESETS);
 	udelay(50);
@@ -462,9 +467,9 @@ u32 suspend_enter(const struct suspend_params *p)
 	curPLLSYS = read32(HW_PLLSYS);
 	/* recalculate */
 	recalc_clocks();
-	/* without downclocking, clocks and their power gating are left alone entirely */
-	if (downclock)
-		do_suspend();
+	/* always switch to FXCLK; only touch its divider if a MEM1 map makes that safe */
+	change_fxdiv = downclock;
+	do_suspend();
 	if (!(p->options & SUSPEND_OPT_KEEP_FAN))
 		clear32(HW_GPIO1OUT, GP_FAN);
 	clear32(HW_GPIO1OUT, GP_DCDC);
@@ -479,13 +484,11 @@ u32 suspend_enter(const struct suspend_params *p)
 	/* wake back up */
 	set32(HW_GPIO1OUT, GP_DCDC);
 	udelay(250000);
-	if (downclock) {
-		write32(HW_IFPOWER, saved_ifpower);
-		udelay(2000);
-		write32(HW_IOPWRCTRL, IOPWR_ALL);
-		udelay(2000);
-		do_resume();
-	}
+	write32(HW_IFPOWER, saved_ifpower);
+	udelay(2000);
+	write32(HW_IOPWRCTRL, IOPWR_ALL);
+	udelay(2000);
+	do_resume();
 	DBG("suspend_enter post-do_resume: ");
 	recalc_clocks();
 	udelay(2000);
